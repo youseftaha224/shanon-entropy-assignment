@@ -12,11 +12,21 @@
 #include <time.h>
 #include <unistd.h>
 
-int detect_burst(const char *dir, double threshold,
-                 time_t window_secs, size_t min_files);
-
 #define SAMPLE_LIMIT (1024 * 1024)
 #define CHUNK_SIZE   65536
+
+#define LOW_ENTROPY  5.0
+#define TRACK_MAX    1024
+#define PATH_BUF     4096
+
+struct track {
+    char   path[PATH_BUF];
+    int    used;
+    int    was_low;
+    time_t jump_at;
+};
+
+static struct track tracked[TRACK_MAX];
 
 static double entropy_from_counts(const size_t counts[256], size_t total)
 {
@@ -132,6 +142,29 @@ size_t scan_dir(const char *dir, double threshold,
     return stored;
 }
 
+static struct track *find_or_add(const char *path)
+{
+    if (strlen(path) >= PATH_BUF)
+        return NULL;
+
+    for (size_t i = 0; i < TRACK_MAX; i++) {
+        if (tracked[i].used && strcmp(tracked[i].path, path) == 0)
+            return &tracked[i];
+    }
+
+    for (size_t i = 0; i < TRACK_MAX; i++) {
+        if (!tracked[i].used) {
+            tracked[i].used = 1;
+            tracked[i].was_low = 0;
+            tracked[i].jump_at = 0;
+            strcpy(tracked[i].path, path);
+            return &tracked[i];
+        }
+    }
+
+    return NULL;
+}
+
 int detect_burst(const char *dir, double threshold,
                  time_t window_secs, size_t min_files)
 {
@@ -148,7 +181,7 @@ int detect_burst(const char *dir, double threshold,
     size_t hits = 0;
     struct dirent *ent;
 
-    while (hits < min_files && (ent = readdir(d)) != NULL) {
+    while ((ent = readdir(d)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
             continue;
 
@@ -158,12 +191,22 @@ int detect_burst(const char *dir, double threshold,
             break;
         snprintf(full, size, "%s%s%s", dir, needs_slash ? "/" : "", ent->d_name);
 
-        struct stat st;
-        if (lstat(full, &st) == 0 && S_ISREG(st.st_mode) &&
-            now - st.st_mtime <= window_secs &&
-            looks_encrypted(full, threshold) == 1) {
-            hits++;
+        struct track *t = find_or_add(full);
+        if (t != NULL) {
+            int high_now = looks_encrypted(full, threshold);
+            int low_now  = looks_encrypted(full, LOW_ENTROPY);
+
+            if (high_now != -1 && low_now != -1) {
+                if (t->was_low && high_now == 1)
+                    t->jump_at = now;
+
+                t->was_low = (low_now == 0);
+            }
+
+            if (t->jump_at != 0 && now - t->jump_at <= window_secs)
+                hits++;
         }
+
         free(full);
     }
 
